@@ -340,6 +340,26 @@ export function cornerParity(cp) {
   for (let i = 7; i >= 1; i--) for (let j = i - 1; j >= 0; j--) if (cp[j] > cp[i]) s++;
   return s % 2;
 }
+// CComb: which slots hold the four U corner pieces 0..3, as a colex rank
+// (0..69). Solved = 0. This is the inverse of "which pieces sit in the U
+// slots": the slot set has a well-defined move table (a move permutes slots
+// by a fixed permutation, so the new slot set is the image of the old one),
+// while the piece set does not (which pieces an R2/F2 move swaps out of U
+// depends on the exact arrangement, not just the set). A phase-2 U/D quarter
+// turn keeps the set; R2/F2/L2/B2 change it, so it tracks the corner/edge
+// interaction the other phase-2 coordinates split apart.
+export function ccombOf(cp) {
+  const slots = [];
+  for (let j = 0; j < 8; j++) if (cp[j] < 4) slots.push(j);
+  return colexRank(slots, 4);
+}
+export function setCComb(cp, idx) {
+  const slots = colexUnrank(idx, 8, 4);
+  const rest = [];
+  for (let j = 0; j < 8; j++) if (!slots.includes(j)) rest.push(j);
+  for (let i = 0; i < 4; i++) cp[slots[i]] = i;
+  for (let i = 0; i < 4; i++) cp[rest[i]] = 4 + i;
+}
 
 // Set a state's tracked subset from a coordinate; the untracked cubies fill the
 // remaining slots in ascending order. (Any right-inverse of the get works: the
@@ -447,6 +467,7 @@ export function initTables() {
   T.urtodf = coordMoveTable(N_URTODF, (s, i) => setSubset(s.ep, 12, [0, 1, 2, 3, 4, 5], i), (s) => urtodfOf(s.ep));
   T.urtoul = coordMoveTable(N_URTOUL, (s, i) => setSubset(s.ep, 12, [0, 1, 2], i), (s) => urtoulOf(s.ep));
   T.ubtodf = coordMoveTable(N_UBTODF, (s, i) => setSubset(s.ep, 12, [3, 4, 5], i), (s) => ubtodfOf(s.ep));
+  T.ccomb = coordMoveTable(70, (s, i) => setCComb(s.cp, i), (s) => ccombOf(s.cp));
   // Phase 1 pruning: (twist, slice) and (flip, slice); index = coord * 495 + slice.
   const allMoves = Array.from({ length: 18 }, (_, m) => m);
   T.sliceTwist = pruningTable(N_SLICE * N_TWIST, allMoves, (i, m) => {
@@ -456,6 +477,13 @@ export function initTables() {
   T.sliceFlip = pruningTable(N_SLICE * N_FLIP, allMoves, (i, m) => {
     const slice = i % N_SLICE, flip = (i / N_SLICE) | 0;
     return T.flip[flip * 18 + m] * N_SLICE + ((T.frtobr[(slice * 24) * 18 + m] / 24) | 0);
+  });
+  // Phase-1 pruning, third table: (twist, flip) jointly — the distance to
+  // twist = 0 and flip = 0 at once, ignoring slice. Neither it nor the slice
+  // tables dominate the other, so the max of the three is a tighter bound.
+  T.twistFlip = pruningTable(N_FLIP * N_TWIST, allMoves, (i, m) => {
+    const flip = (i / N_TWIST) | 0, twist = i % N_TWIST;
+    return T.flip[flip * 18 + m] * N_TWIST + T.twist[twist * 18 + m];
   });
   // Phase 2 pruning: (corner/edge perm, slice-edge perm, corner parity).
   // Phase-2 moves keep the slice-edge slots fixed, so only the 24 permutations
@@ -476,6 +504,18 @@ export function initTables() {
     const c = (i / 2 / 24) | 0;
     const flipParity = (m % 3) === 1 ? 0 : 1;
     return (T.urtodf[c * 18 + m] * 24 + slicePermMove(slice, m)) * 2 + (parity ^ flipParity);
+  });
+  // Third phase-2 table: (URtoDF, CComb, parity) jointly. The two tables above
+  // split edge and corner information; this one pairs the edge subset with
+  // which corners sit in the U layer, catching the joint constraint they miss
+  // (a state whose edges need 5 and corners need 5 can jointly need 7).
+  // Index = urtodf * 140 + ccomb * 2 + parity (2,822,400 entries).
+  T.urtodfCCombP = pruningTable(N_URTODF * 140, MOVES2, (i, m) => {
+    const parity = i % 2;
+    const ccomb = ((i / 2) | 0) % 70;
+    const urtodf = (i / 140) | 0;
+    const flipParity = (m % 3) === 1 ? 0 : 1;
+    return T.urtodf[urtodf * 18 + m] * 140 + T.ccomb[ccomb * 18 + m] * 2 + (parity ^ flipParity);
   });
   // Merge URtoUL + UBtoDF into URtoDF (or -1 on a clash). At a phase-2 start
   // the cube is in the subgroup, so edges 0..2 and 3..5 sit inside slots 0..7:
@@ -549,6 +589,7 @@ export function solveAxis(s0, nodeBudget) {
   const urftodlf0 = urftodlfOf(s0.cp);
   const urtoul0 = urtoulOf(s0.ep);
   const ubtodf0 = ubtodfOf(s0.ep);
+  const ccomb0 = ccombOf(s0.cp);
 
   const path = new Int8Array(64);
   let best = null;
@@ -556,27 +597,35 @@ export function solveAxis(s0, nodeBudget) {
   let spent = 0;
   let stop = false;
 
-  const dist1 = (flip, twist, slice) =>
-    Math.max(T.sliceFlip[flip * N_SLICE + slice], T.sliceTwist[twist * N_SLICE + slice]);
-  const dist2 = (urtodf, urftodlf, frtobr, parity) => {
+  // Lazy third bound: the twist/flip table is only consulted when the two
+  // slice tables do not already prune (at a leaf all three are 0 together,
+  // so the leaf check is unchanged).
+  const dist1 = (flip, twist, slice) => {
+    const d = Math.max(T.sliceFlip[flip * N_SLICE + slice], T.sliceTwist[twist * N_SLICE + slice]);
+    if (d === 0) return 0;
+    const d3 = T.twistFlip[flip * N_TWIST + twist];
+    return d3 > d ? d3 : d;
+  };
+  const dist2 = (urtodf, urftodlf, frtobr, parity, ccomb) => {
     const perm = frtobr % 24;
     return Math.max(
       T.sliceURtoDFParity[(urtodf * 24 + perm) * 2 + parity],
-      T.sliceURFtoDLFParity[(urftodlf * 24 + perm) * 2 + parity]
+      T.sliceURFtoDLFParity[(urftodlf * 24 + perm) * 2 + parity],
+      T.urtodfCCombP[urtodf * 140 + ccomb * 2 + parity]
     );
   };
 
-  function phase2(depth, togo, urtodf, urftodlf, frtobr, parity, last) {
+  function phase2(depth, togo, urtodf, urftodlf, frtobr, parity, ccomb, last) {
     if (++spent > nodeBudget) { stop = true; return false; }
-    if (togo === 0) return dist2(urtodf, urftodlf, frtobr, parity) === 0;
-    if (dist2(urtodf, urftodlf, frtobr, parity) > togo) return false;
+    if (togo === 0) return dist2(urtodf, urftodlf, frtobr, parity, ccomb) === 0;
+    if (dist2(urtodf, urftodlf, frtobr, parity, ccomb) > togo) return false;
     const next = NEXT2[last];
     for (let k = 0; k < next.length; k++) {
       const m = next[k];
       path[depth] = m;
       if (phase2(depth + 1, togo - 1,
         T.urtodf[urtodf * 18 + m], T.urftodlf[urftodlf * 18 + m], T.frtobr[frtobr * 18 + m],
-        (m % 3) === 1 ? parity : parity ^ 1, (m / 3) | 0)) return true;
+        (m % 3) === 1 ? parity : parity ^ 1, T.ccomb[ccomb * 18 + m], (m / 3) | 0)) return true;
       if (stop) return false;
     }
     return false;
@@ -585,6 +634,7 @@ export function solveAxis(s0, nodeBudget) {
   function startPhase2(d1, first) {
     let urftodlf = urftodlf0, frtobr = frtobr0, parity = parity0;
     let urtoul = urtoul0, ubtodf = ubtodf0;
+    let ccomb = ccomb0;
     for (let i = 0; i < d1; i++) {
       const m = path[i];
       urftodlf = T.urftodlf[urftodlf * 18 + m];
@@ -592,13 +642,14 @@ export function solveAxis(s0, nodeBudget) {
       parity = (m % 3) === 1 ? parity : parity ^ 1;
       urtoul = T.urtoul[urtoul * 18 + m];
       ubtodf = T.ubtodf[ubtodf * 18 + m];
+      ccomb = T.ccomb[ccomb * 18 + m];
     }
     const urtodf = T.merge[urtoul * 336 + ubtodf];
     if (urtodf < 0) return;
     const last = d1 === 0 ? 6 : (path[d1 - 1] / 3) | 0;
-    const d2min = dist2(urtodf, urftodlf, frtobr, parity);
+    const d2min = dist2(urtodf, urftodlf, frtobr, parity, ccomb);
     for (let d2 = d2min; d1 + d2 < bestLen; d2++) {
-      if (phase2(d1, d2, urtodf, urftodlf, frtobr, parity, last)) {
+      if (phase2(d1, d2, urtodf, urftodlf, frtobr, parity, ccomb, last)) {
         best = Array.from(path.subarray(0, d1 + d2));
         bestLen = d1 + d2;
         if (first) stop = true;
@@ -639,43 +690,46 @@ export function solveAxis(s0, nodeBudget) {
   return { moves: best, nodes: spent };
 }
 
-function mapMoveNumbers(moves, inv) {
+export function mapMoveNumbers(moves, inv) {
   return moves.map((m) => FACES.indexOf(inv[FACES[(m / 3) | 0]]) * 3 + (m % 3));
 }
 
 /**
- * Solve one cube under several views and keep the shortest solution:
- * as-is, rotated so the F/B axis is the two-phase axis (rotX), rotated so the
- * R/L axis is (rotZ), and the inverse cube (a solution of the inverse,
- * inverted, solves the original). Each view gets `nodesPerView` nodes.
+ * Solve one cube under six views and keep the shortest solution: the three
+ * two-phase axes (U/D as-is, F/B via rotX, R/L via rotZ), each in the forward
+ * and in the inverse direction. The inverse views solve the inverted cube and
+ * invert the moves back: solution(s0) = mapMoves(invert(solution(invert(rot
+ * (s0)))), axisMap). Each view gets `nodesPerView` nodes.
  */
-export function solveCube(s0, nodesPerView) {
+export function solveCube(s0, nodesPerView, newViewBudget = nodesPerView) {
   initTables();
   let best = null;
   let totalNodes = 0;
   const consider = (moves) => {
     if (moves && (!best || moves.length < best.length)) best = moves;
   };
-  let r = solveAxis(s0, nodesPerView);
-  totalNodes += r.nodes;
-  consider(r.moves);
-  const sx = fromFacelets(rotXFacelets(toFacelets(s0)));
-  r = solveAxis(sx, nodesPerView);
-  totalNodes += r.nodes;
-  if (r.moves) consider(mapMoveNumbers(r.moves, XINV));
-  const sz = fromFacelets(rotZFacelets(toFacelets(s0)));
-  r = solveAxis(sz, nodesPerView);
-  totalNodes += r.nodes;
-  if (r.moves) consider(mapMoveNumbers(r.moves, ZINV));
-  const si = invertState(s0);
-  r = solveAxis(si, nodesPerView);
-  totalNodes += r.nodes;
-  if (r.moves) consider(invertMoves(r.moves));
+  // The two inverse-rotated views are diversity views: they reach G1 states
+  // the four main views miss (e.g. i004's 19), and they find them quickly, so
+  // they may run on a smaller budget than the main views.
+  const views = [
+    [s0, null, nodesPerView],
+    [fromFacelets(rotXFacelets(toFacelets(s0))), (m) => mapMoveNumbers(m, XINV), nodesPerView],
+    [fromFacelets(rotZFacelets(toFacelets(s0))), (m) => mapMoveNumbers(m, ZINV), nodesPerView],
+    [invertState(s0), (m) => invertMoves(m), nodesPerView],
+    [invertState(fromFacelets(rotXFacelets(toFacelets(s0)))), (m) => mapMoveNumbers(invertMoves(m), XINV), newViewBudget],
+    [invertState(fromFacelets(rotZFacelets(toFacelets(s0)))), (m) => mapMoveNumbers(invertMoves(m), ZINV), newViewBudget],
+  ];
+  for (const [sv, back, budget] of views) {
+    const r = solveAxis(sv, budget);
+    totalNodes += r.nodes;
+    if (r.moves) consider(back ? back(r.moves) : r.moves);
+  }
   return { moves: best, nodes: totalNodes };
 }
 
 // ---------------------------------------------------------------- entry point
-const NODES_PER_VIEW = 8_000_000;
+const NODES_PER_VIEW = 6_000_000;
+const NEWVIEW_NODES = 2_000_000;
 
 function main() {
   const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
@@ -685,7 +739,7 @@ function main() {
     const facelets = readFileSync(join(I, id, 'cube.txt'), 'utf8').trim();
     const state = fromFacelets(facelets);
     if (state === null) throw new Error(`${id}/cube.txt names no cube`);
-    const { moves } = solveCube(state, NODES_PER_VIEW);
+    const { moves } = solveCube(state, NODES_PER_VIEW, NEWVIEW_NODES);
     // Safety: never leave an instance unanswered; an empty file is valid
     // format (0 points) where a solution could not be found.
     const text = moves ? moves.map(moveName).join(' ') : '';
